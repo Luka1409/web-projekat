@@ -163,14 +163,18 @@
     let cameraY = 0;
     let targetX = 0;
     let targetY = 0;
+    let mouseScreenX = window.innerWidth / 2;
+    let mouseScreenY = window.innerHeight / 2;
     let myMass = 100;
-    let zoom = 0.5;
+    let zoom = 2;
     let targetZoom = 0.5;
     let pendingJoinName = null;
 
     const players = {};
     const bots = {};
     const food = {};
+    const ejected = {};
+    const viruses = {};
 
     function resize() {
       canvas.width = window.innerWidth;
@@ -215,8 +219,11 @@
           data.bots.forEach((bot) => {
             bots[bot.id] = bot;
           });
-          data.food.forEach((f) => {
-            food[f.id] = f;
+          (data.ejected || []).forEach((p) => {
+          ejected[p.id] = p;
+          });
+          (data.viruses || []).forEach((v) => {
+            viruses[v.id] = v;
           });
           statusEl.textContent = 'Waiting for you to join...';
         }
@@ -263,6 +270,34 @@
             }
           });
           Object.assign(food, nextFood);
+          
+          // Update ejected mass
+          const nextEjected = {};
+          (data.ejected || []).forEach((p) => {
+            nextEjected[p.id] = p;
+          });
+
+          Object.keys(ejected).forEach((id) => {
+            if (!nextEjected[id]) {
+              delete ejected[id];
+            }
+          });
+
+          // Update viruses
+          const nextViruses = {};
+          (data.viruses || []).forEach((v) => {
+            nextViruses[v.id] = v;
+          });
+
+          Object.keys(viruses).forEach((id) => {
+            if (!nextViruses[id]) {
+              delete viruses[id];
+            }
+          });
+
+          Object.assign(viruses, nextViruses);
+
+          Object.assign(ejected, nextEjected);
 
           // Update leaderboard
           lbEntries.innerHTML = '';
@@ -295,7 +330,15 @@
       if (!isJoined || !socket || socket.readyState !== WebSocket.OPEN) {
         return;
       }
-      socket.send(JSON.stringify({ type: 'move', x: targetX, y: targetY }));
+
+      targetX = cameraX + mouseScreenX / zoom;
+      targetY = cameraY + mouseScreenY / zoom;
+
+      socket.send(JSON.stringify({
+        type: 'move',
+        x: targetX,
+        y: targetY
+      }));
     }
 
     playBtn.addEventListener('click', () => {
@@ -316,22 +359,147 @@
     });
 
     window.addEventListener('mousemove', (event) => {
-      if (!isJoined) {
-        return;
-      }
       const rect = canvas.getBoundingClientRect();
-      const mouseX = event.clientX - rect.left;
-      const mouseY = event.clientY - rect.top;
 
-      // Convert screen coordinates to world coordinates
-      const worldMouseX = cameraX + mouseX / zoom;
-      const worldMouseY = cameraY + mouseY / zoom;
-
-      targetX = worldMouseX;
-      targetY = worldMouseY;
+      mouseScreenX = event.clientX - rect.left;
+      mouseScreenY = event.clientY - rect.top;
     });
 
-    setInterval(sendMove, 50);
+    setInterval(sendMove, 16);
+
+    window.addEventListener('keydown', (event) => {
+      if (!isJoined || !socket || socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      if (event.code === 'Space') {
+        event.preventDefault();
+        socket.send(JSON.stringify({ type: 'split' }));
+      }
+
+      if (event.key.toLowerCase() === 'w') {
+        event.preventDefault();
+        socket.send(JSON.stringify({ type: 'feed' }));
+      }
+    });
+
+    function drawEntity(entity, isMe) {
+      const cells = entity.cells && entity.cells.length ? entity.cells : [entity];
+
+      for (const cell of cells) {
+        const screenX = (cell.x - cameraX) * zoom;
+        const screenY = (cell.y - cameraY) * zoom;
+        const radius = massToRadius(cell.mass);
+
+        if (screenX + radius < 0 || screenX - radius > canvas.width ||
+            screenY + radius < 0 || screenY - radius > canvas.height) {
+          continue;
+        }
+
+        ctx.beginPath();
+        ctx.fillStyle = cell.color || entity.color;
+        ctx.strokeStyle = isMe ? '#ffffff' : 'rgba(255,255,255,0.3)';
+        ctx.lineWidth = isMe ? 4 : 2;
+        ctx.arc(screenX, screenY, radius * zoom, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `${Math.max(12, radius * zoom * 0.3)}px Arial`;
+        ctx.textAlign = 'center';
+        ctx.fillText(entity.name, screenX, screenY - radius * zoom - 5);
+      }
+    }
+
+    function drawVirus(virus) {
+      const screenX = (virus.x - cameraX) * zoom;
+      const screenY = (virus.y - cameraY) * zoom;
+      const radius = massToRadius(virus.mass) * zoom;
+
+      if (screenX + radius < 0 || screenX - radius > canvas.width ||
+          screenY + radius < 0 || screenY - radius > canvas.height) {
+        return;
+      }
+
+      const spikes = 24;
+
+      ctx.beginPath();
+
+      for (let i = 0; i <= spikes; i++) {
+        const angle = (Math.PI * 2 * i) / spikes;
+        const r = radius * (i % 2 === 0 ? 1.14 : 0.9);
+        const x = screenX + Math.cos(angle) * r;
+        const y = screenY + Math.sin(angle) * r;
+
+        if (i === 0) {
+          ctx.moveTo(x, y);
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+
+      ctx.closePath();
+      ctx.fillStyle = virus.color || '#21d65b';
+      ctx.fill();
+
+      ctx.strokeStyle = '#0b8f37';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
+    function getEntityCellsForDrawing(entity, type, isMe = false) {
+      const result = [];
+
+      if (entity.cells && entity.cells.length) {
+        entity.cells.forEach((cell) => {
+          result.push({
+            type,
+            isMe,
+            name: entity.name,
+            color: cell.color || entity.color,
+            x: cell.x,
+            y: cell.y,
+            mass: cell.mass,
+          });
+        });
+      } else {
+        result.push({
+          type,
+          isMe,
+          name: entity.name,
+          color: entity.color,
+          x: entity.x,
+          y: entity.y,
+          mass: entity.mass,
+        });
+      }
+
+      return result;
+    }
+
+    function drawSingleCell(item) {
+      const screenX = (item.x - cameraX) * zoom;
+      const screenY = (item.y - cameraY) * zoom;
+      const radius = massToRadius(item.mass);
+
+      if (screenX + radius < 0 || screenX - radius > canvas.width ||
+          screenY + radius < 0 || screenY - radius > canvas.height) {
+        return;
+      }
+
+      ctx.beginPath();
+      ctx.fillStyle = item.color;
+      ctx.strokeStyle = item.isMe ? '#ffffff' : 'rgba(255,255,255,0.3)';
+      ctx.lineWidth = item.isMe ? 4 : 2;
+      ctx.arc(screenX, screenY, radius * zoom, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `${Math.max(12, radius * zoom * 0.3)}px Arial`;
+      ctx.textAlign = 'center';
+      ctx.fillText(item.name || '', screenX, screenY - radius * zoom - 5);
+    }
 
     function draw() {
       ctx.fillStyle = '#111';
@@ -346,16 +514,35 @@
       myMass = me.mass;
       massEl.textContent = `Mass: ${Math.round(myMass)}`;
 
+      let myX = me.x;
+      let myY = me.y;
+
+      if (me.cells && me.cells.length) {
+        let sx = 0;
+        let sy = 0;
+        let sm = 0;
+
+        me.cells.forEach((cell) => {
+          sx += cell.x * cell.mass;
+          sy += cell.y * cell.mass;
+          sm += cell.mass;
+        });
+
+        myX = sx / sm;
+        myY = sy / sm;
+      }
+
       // Camera follows player
-      const targetCamX = me.x - canvas.width / 2 / zoom;
-      const targetCamY = me.y - canvas.height / 2 / zoom;
-      cameraX += (targetCamX - cameraX) * 0.1;
-      cameraY += (targetCamY - cameraY) * 0.1;
+      const targetCamX = myX - canvas.width / 2 / zoom;
+      const targetCamY = myY - canvas.height / 2 / zoom;
+
+      cameraX += (targetCamX - cameraX) * 0.35;
+      cameraY += (targetCamY - cameraY) * 0.35;
 
       // Zoom based on mass - smooth transition
-      const baseZoom = 1.5;
-      targetZoom = baseZoom / Math.sqrt(myMass / 50);
-      zoom += (targetZoom - zoom) * 0.03;
+      const baseZoom = 2;
+      targetZoom = Math.max(1.55, baseZoom / Math.pow(myMass / 50, 0.18));
+      zoom += (targetZoom - zoom) * 0.02;
 
       // Draw grid
       ctx.strokeStyle = 'rgba(255,255,255,0.08)';
@@ -406,12 +593,13 @@
         ctx.fill();
       }
 
-      // Draw bots
-      for (const id in bots) {
-        const bot = bots[id];
-        const screenX = (bot.x - cameraX) * zoom;
-        const screenY = (bot.y - cameraY) * zoom;
-        const radius = massToRadius(bot.mass);
+      // Draw ejected mass
+      for (const id in ejected) {
+        const p = ejected[id];
+
+        const screenX = (p.x - cameraX) * zoom;
+        const screenY = (p.y - cameraY) * zoom;
+        const radius = massToRadius(p.mass);
 
         if (screenX + radius < 0 || screenX - radius > canvas.width ||
             screenY + radius < 0 || screenY - radius > canvas.height) {
@@ -419,43 +607,74 @@
         }
 
         ctx.beginPath();
-        ctx.fillStyle = bot.color;
-        ctx.strokeStyle = 'rgba(255,255,255,0.3)';
-        ctx.lineWidth = 2;
+        ctx.fillStyle = p.color || '#ffffff';
         ctx.arc(screenX, screenY, radius * zoom, 0, Math.PI * 2);
         ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.font = `${Math.max(12, radius * zoom * 0.3)}px Arial`;
-        ctx.textAlign = 'center';
-        ctx.fillText(bot.name, screenX, screenY - radius * zoom - 5);
       }
 
-      // Draw players
+      const drawItems = [];
+
+      for (const id in viruses) {
+        drawItems.push({
+          type: 'virus',
+          x: viruses[id].x,
+          y: viruses[id].y,
+          mass: viruses[id].mass,
+          color: viruses[id].color || '#21d65b',
+          virus: viruses[id],
+        });
+      }
+
+      for (const id in bots) {
+        drawItems.push({
+          type: 'cell',
+          isMe: false,
+          name: bots[id].name,
+          color: bots[id].color,
+          x: bots[id].x,
+          y: bots[id].y,
+          mass: bots[id].mass,
+        });
+      }
+
       for (const id in players) {
         const player = players[id];
-        const screenX = (player.x - cameraX) * zoom;
-        const screenY = (player.y - cameraY) * zoom;
-        const radius = massToRadius(player.mass);
 
-        if (screenX + radius < 0 || screenX - radius > canvas.width ||
-            screenY + radius < 0 || screenY - radius > canvas.height) {
-          continue;
+        if (player.cells && player.cells.length) {
+          player.cells.forEach((cell) => {
+            drawItems.push({
+              type: 'cell',
+              isMe: id === clientId,
+              name: player.name,
+              color: cell.color || player.color,
+              x: cell.x,
+              y: cell.y,
+              mass: cell.mass,
+            });
+          });
+        } else {
+          drawItems.push({
+            type: 'cell',
+            isMe: id === clientId,
+            name: player.name,
+            color: player.color,
+            x: player.x,
+            y: player.y,
+            mass: player.mass,
+          });
         }
+      }
 
-        ctx.beginPath();
-        ctx.fillStyle = player.color;
-        ctx.strokeStyle = id === clientId ? '#ffffff' : 'rgba(255,255,255,0.3)';
-        ctx.lineWidth = id === clientId ? 4 : 2;
-        ctx.arc(screenX, screenY, radius * zoom, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+      // Manji se crta prvi, veći posle.
+      // Zato veći bude iznad manjeg.
+      drawItems.sort((a, b) => a.mass - b.mass);
 
-        ctx.fillStyle = '#ffffff';
-        ctx.font = `${Math.max(12, radius * zoom * 0.3)}px Arial`;
-        ctx.textAlign = 'center';
-        ctx.fillText(player.name, screenX, screenY - radius * zoom - 5);
+      for (const item of drawItems) {
+        if (item.type === 'virus') {
+          drawVirus(item.virus);
+        } else {
+          drawSingleCell(item);
+        }
       }
 
       // Draw minimap
